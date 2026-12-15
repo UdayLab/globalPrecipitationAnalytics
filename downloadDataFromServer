@@ -1,0 +1,96 @@
+"""Download the GPCP Daily precipitation files (NetCDF) from NOAA NCEI.
+
+The archive begins on 1 October 1996. Files are saved as files/<year>/<name>.nc.
+The script can be stopped and re-run: files already downloaded are skipped.
+"""
+import os
+import time
+
+import requests
+from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from tqdm import tqdm
+from urllib3.util.retry import Retry
+
+BASE_URL = ('https://www.ncei.noaa.gov/data/'
+            'global-precipitation-climatology-project-gpcp-daily/access/')
+START_YEAR = 1996   # first year available
+END_YEAR = 2025     # last year to download (inclusive)
+OUTPUT_DIR = 'files'
+TIMEOUT = 60        # seconds
+
+
+def create_session():
+    """Return a session that retries temporary network and server errors."""
+    retry = Retry(total=5, backoff_factor=2,
+                  status_forcelist=[429, 500, 502, 503, 504])
+    session = requests.Session()
+    session.mount('https://', HTTPAdapter(max_retries=retry))
+    return session
+
+
+def list_files(session, year):
+    """Return the names of the .nc files available for a year."""
+    response = session.get(f'{BASE_URL}{year}/', timeout=TIMEOUT)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.content, 'html.parser')
+    return sorted({os.path.basename(link['href'])
+                   for link in soup.find_all('a', href=True)
+                   if link['href'].endswith('.nc')})
+
+
+def download_file(session, url, path):
+    """Download to a temporary name, so that a partial file is never kept as complete."""
+    response = session.get(url, timeout=TIMEOUT)
+    response.raise_for_status()
+    with open(path + '.part', 'wb') as f:
+        f.write(response.content)
+    os.replace(path + '.part', path)
+
+
+def main():
+    session = create_session()
+    failed = []
+    pending = []    # (year, url, path) of the files still to download
+    done = 0        # files already downloaded in an earlier run
+
+    # List all the files first, so that the progress bar knows the total.
+    for year in tqdm(range(START_YEAR, END_YEAR + 1), desc='Listing files', unit='year'):
+        try:
+            names = list_files(session, year)
+        except requests.RequestException as e:
+            tqdm.write(f'{year}: could not list files: {e}')
+            failed.append(f'{BASE_URL}{year}/')
+            continue
+
+        year_dir = os.path.join(OUTPUT_DIR, str(year))
+        os.makedirs(year_dir, exist_ok=True)
+        for name in names:
+            path = os.path.join(year_dir, name)
+            if os.path.exists(path):
+                done += 1
+            else:
+                pending.append((year, f'{BASE_URL}{year}/{name}', path))
+
+    print(f'{done + len(pending)} files: {done} already downloaded, {len(pending)} to download')
+
+    with tqdm(total=done + len(pending), initial=done, unit='file') as bar:
+        for year, url, path in pending:
+            bar.set_description(f'Downloading {year}')
+            try:
+                download_file(session, url, path)
+                bar.update(1)
+            except requests.RequestException as e:
+                tqdm.write(f'Failed: {url}: {e}')
+                failed.append(url)
+            time.sleep(0.1)  # be gentle on the server
+
+    if failed:
+        print(f'\n{len(failed)} download(s) failed; run the script again to retry:')
+        print('\n'.join(failed))
+    else:
+        print('\nAll files downloaded.')
+
+
+if __name__ == '__main__':
+    main()
